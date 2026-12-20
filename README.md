@@ -6,7 +6,9 @@
   <p>macOS 13 及以上　·　Apple 芯片与 Intel　·　SwiftUI / AppKit</p>
 </div>
 
-当 Mac 能访问开发服务、远程服务器却无法下载依赖时，ServerProxy 可以通过 SSH 反向转发，让远端程序使用 Mac 上已有的代理。多台主机可以同时连接，各自使用独立的代理端口。关闭主窗口后，仍可从菜单栏查看连接状态、请求耗时和空闲显存。
+我开发 ServerProxy 的初衷，是为了**在远程 Linux 服务器上使用 Codex**。Mac 上的 Codex 可以正常使用，但通过 SSH 登录服务器后，远端运行的 Codex 仍需要能访问 OpenAI 服务。为此，我用 SSH 反向转发，让远端的 Codex 也能使用 Mac 上已有的代理。
+
+后来，我把多主机管理、断线重连和 GPU 显存监测也加入了应用。现在可以为每台服务器设置独立的代理端口，直接在 Mac 菜单栏查看连接状态、请求耗时和空闲显存。
 
 ![多主机代理面板](docs/images/panel.png)
 
