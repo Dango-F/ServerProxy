@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" alt="服务器代理应用图标">
   <h1>服务器代理 · ServerProxy</h1>
   <p>在 Mac 菜单栏管理远程 Linux 主机的代理连接，查看 GPU 显存、训练进程及对应的 tmux 会话。</p>
-  <p><a href="https://github.com/Dango-F/ServerProxy/releases/download/v4.70.1/ServerProxy-4.70.1-universal.zip"><strong>下载通用版 ZIP · 4.13 MB</strong></a>　·　<a href="https://github.com/Dango-F/ServerProxy/releases/tag/v4.70.1">版本说明与校验值</a>　·　<a href="#快速开始">快速开始</a></p>
+  <p><a href="https://github.com/Dango-F/ServerProxy/releases/download/v4.70.1/ServerProxy-4.70.1-universal.dmg"><strong>下载 DMG · 4.68 MB</strong></a>　·　<a href="https://github.com/Dango-F/ServerProxy/releases/download/v4.70.1/ServerProxy-4.70.1-universal.zip">下载 ZIP · 4.13 MB</a>　·　<a href="https://github.com/Dango-F/ServerProxy/releases/tag/v4.70.1">版本说明与校验值</a>　·　<a href="#快速开始">快速开始</a></p>
   <p>macOS 13 及以上　·　Apple 芯片与 Intel　·　SwiftUI / AppKit</p>
 </div>
 
@@ -14,7 +14,7 @@
 
 ![多主机代理面板](docs/images/panel.png)
 
-> 以上及下方界面使用演示主机与模拟读数。v4.70.1 的应用本体约 **14.46 MB**，ZIP 约 **4.13 MB**，包含三个通用架构可执行文件及配套脚本。体积按十进制计算，不含本机代理客户端、远端开发工具及后续产生的日志。
+> 以上及下方界面使用演示主机与模拟读数。v4.70.1 的应用本体约 **14.46 MB**，DMG 约 **4.68 MB**，ZIP 约 **4.13 MB**，包含三个通用架构可执行文件及配套脚本。体积按十进制计算，不含本机代理客户端、远端开发工具及后续产生的日志。
 
 ## 日常使用
 
@@ -45,7 +45,7 @@
 ## 快速开始
 
 1. **准备环境。** Mac 上运行 Clash，确认本地 HTTP 或混合代理端口可用。远端需允许 SSH 反向转发，使用 Linux 和 Bash，提供 Python 3.6 或更高版本、curl、可读的 `/proc/net/tcp` 和可写的用户主目录。
-2. **打开应用。** 下载并解压 ZIP，将「服务器代理.app」移入「应用程序」。升级时请在方便断开代理时退出旧版，替换原应用后重新打开并连接。发行包采用本地临时签名，未经过 Apple 公证，macOS 可能阻止首次打开。也可审阅源码后在本机编译。
+2. **安装应用。** 双击打开 DMG，将「服务器代理.app」拖到「应用程序」文件夹，然后推出磁盘映像。也可以下载 ZIP，解压后将应用移入「应用程序」。升级时请在方便断开代理时退出旧版，替换原应用后重新打开并连接。发行包采用本地临时签名，未经过 Apple 公证，macOS 可能阻止首次打开。也可审阅源码后在本机编译。
 3. **选择主机。** 已有 SSH 别名可直接选择。首次添加时点「① 新建 SSH」，核对登录地址、端口和主机指纹，再完成认证。
 4. **选择「一键配置」。** 核对主机、远端代理端口和命令后缀，按提示确认变更。应用先建立 SSH 隧道、测试网络，备份原文件后再写入代理配置。代理验证通过后，应用会检查现有 Codex，缺少时才安装，并验证桌面端能否找到和启动它。
 5. **完成首次登录。** 如果提示「等待登录」，点「复制登录命令」，在 Mac 终端执行并按提示授权，再回到应用点「重新验证」。已登录的账号可跳过此步。
@@ -78,3 +78,13 @@ codesign --verify --deep --strict --all-architectures "build/服务器代理.app
 ```
 
 构建脚本分别编译 arm64 与 x86_64 版本，再合并为通用应用。远端脚本与图标一并打包。
+
+### 打包发布
+
+每个新版本都提供 DMG 和 ZIP。在仓库根目录执行以下命令，使用上一步构建的同一份应用生成两种格式。
+
+```bash
+/bin/bash Sources/package_release.sh "$PWD/build/服务器代理.app" "$PWD/build/release"
+```
+
+脚本从应用读取版本号，验证签名和双架构，检查两种安装包的完整性并输出 SHA-256。发布 GitHub Release 时，请同时上传 `build/release` 中对应版本的 DMG 和 ZIP，附上两个校验值。
