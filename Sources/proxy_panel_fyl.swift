@@ -622,15 +622,26 @@ private struct GPUJobState: Equatable {
     func rows(_ card:GPUDevice, owner:String?=nil) -> [GPUJob] {
         report?.rows.filter { $0.gpu == card.id && (owner == nil || $0.owner == owner) } ?? []
     }
-    func note(_ card:GPUDevice, owner:String?=nil) -> String {
+    private func unknownOwners(_ card:GPUDevice) -> Int {
+        guard let report else { return 0 }
+        return report.rows.lazy.filter {
+            $0.gpu == card.id && ($0.owner?.isEmpty != false || $0.owner == "其他用户")
+        }.count
+    }
+    func countHelp(_ card:GPUDevice, owner:String?) -> String? {
+        guard owner != nil, available(card) else { return nil }
+        let unknown=unknownOwners(card)
+        guard unknown>0 else { return nil }
+        return "这张显卡上有 \(unknown) 个进程无法识别所属用户，未计入当前筛选结果。"
+    }
+    func note(_ card:GPUDevice, owner:String?=nil, compact:Bool=false) -> String {
         guard let report else { return error }
         if !available(card) { return "驱动未提供完整进程信息" }
         if report.truncated { return "进程较多，仅列出部分记录" }
         guard rows(card,owner:owner).isEmpty else { return "" }
         if owner != nil {
-            if report.rows.contains(where: { $0.gpu == card.id && ($0.owner == nil || $0.owner == "其他用户") }) {
-                return "无匹配进程，部分用户无法识别"
-            }
+            // The compact popover has no count badge to hover over.
+            if compact && unknownOwners(card)>0 { return "无匹配进程，部分用户无法识别" }
             return "该用户暂无可见进程"
         }
         return "未发现可见进程"
@@ -642,11 +653,10 @@ private struct GPUJobState: Equatable {
     func count(_ card:GPUDevice, owner:String?) -> String? {
         guard available(card), let report else { return nil }
         let n=rows(card,owner:owner).count
-        let partial=report.truncated || (owner != nil && report.rows.contains {
-            $0.gpu==card.id && ($0.owner==nil || $0.owner=="其他用户")
-        })
-        if partial && n==0 { return nil }
-        return String(n)+(partial ? "+":"")+" 个进程"
+        // With a filter, count exactly the same rows as the expanded list.
+        if owner != nil { return "\(n) 个进程" }
+        if report.truncated && n==0 { return nil }
+        return String(n)+(report.truncated ? "+":"")+" 个进程"
     }
 
     // Only bounded numeric identities and cache flags go over the existing control pipe.
@@ -5891,7 +5901,7 @@ private struct GPUProcessList: View {
     var body:some View {
         let owner=model.gpuOptions.owner(for:host)
         let rows=jobs.rows(gpu,owner:owner)
-        let note=jobs.note(gpu,owner:owner)
+        let note=jobs.note(gpu,owner:owner,compact:compact)
         VStack(alignment:.leading,spacing:0) {
             if !compact {
                 HStack(spacing:12) {
@@ -5941,7 +5951,7 @@ private struct HostGPUCard: View {
         guard let jobs else { return 52 }
         let owner=options.owner(for:host)
         let count=jobs.rows(gpu,owner:owner).count
-        let lines=min(2,count)*24 + (count>2 ? 20:0) + (jobs.note(gpu,owner:owner).isEmpty ? 0:20)
+        let lines=min(2,count)*24 + (count>2 ? 20:0) + (jobs.note(gpu,owner:owner,compact:true).isEmpty ? 0:20)
         return CGFloat(62+lines)
     }
     private func row(_ gpu: GPUDevice) -> some View {
@@ -6067,14 +6077,25 @@ private struct GPUCardRow: View {
         guard options.showJobs, let snap=model.gpuData[host], snap.fresh, snap.supportsJobs else { return nil }
         return snap.jobs
     }
+    // Use the property wrapper when building with Command Line Tools without SwiftUIMacros.
+    private typealias HoverState = SwiftUI.State<Bool>
+    @HoverState private var hoveringCount=false
+    private var countHint:String? {
+        hoveringCount ? jobs?.countHelp(gpu,owner:options.owner(for:host)) : nil
+    }
     @ViewBuilder private var jobCount: some View {
         if let jobs {
             // Reserve the badge without a spinner, placeholder count or layout shift.
             Color.clear.frame(width:gpu.mig ? 48:72,height:16).overlay(alignment:.leading) {
                 if let count=jobs.count(gpu,owner:options.owner(for:host)) {
-                    Text(count).font(.caption2).monospacedDigit()
+                    let badge=Text(count).font(.caption2).monospacedDigit()
                         .foregroundStyle(.secondary).fixedSize().padding(.horizontal,5).padding(.vertical,1)
                         .background(Color.primary.opacity(0.055),in:Capsule())
+                    if let hint=jobs.countHelp(gpu,owner:options.owner(for:host)) {
+                        badge.contentShape(Rectangle()).help(hint)
+                            .onHover { hoveringCount=$0 }
+                            .onDisappear { hoveringCount=false }
+                    } else { badge }
                 }
             }
         }
@@ -6122,14 +6143,14 @@ private struct GPUCardRow: View {
                                 }
                                 Text(verbatim:gpu.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
-                        }.frame(width:148,alignment:.leading).help(gpu.name)
+                        }.frame(width:148,alignment:.leading).help(countHint ?? gpu.name)
                         meter
                         Text(options.memory(gpu.free)+" "+options.unit).fontWeight(.medium).frame(width:95,alignment:.trailing)
                         Text(value(gpu.load,"%")).frame(width:66,alignment:.trailing)
                         if options.temperature { Text(value(gpu.temp,"°C")).frame(width:48,alignment:.trailing) }
                         if options.power { Text(value(gpu.watts," W")).frame(width:64,alignment:.trailing) }
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).help("展开设备详情，右键复制 GPU 指令")
+                }.buttonStyle(.plain).help(countHint ?? "展开设备详情，右键复制 GPU 指令")
                 Menu { commands } label: { Image(systemName:"ellipsis.circle") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width:22)
                     .accessibilityLabel("GPU \(gpu.index) 指令")

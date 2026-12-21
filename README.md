@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" alt="服务器代理应用图标">
   <h1>服务器代理 · ServerProxy</h1>
   <p>在 Mac 菜单栏管理远程 Linux 主机的代理连接，查看 GPU 显存、训练进程及对应的 tmux 会话。</p>
-  <p><a href="https://github.com/Dango-F/ServerProxy/releases/download/v4.70/ServerProxy-4.70-universal.zip"><strong>下载通用版 ZIP · 4.12 MB</strong></a>　·　<a href="https://github.com/Dango-F/ServerProxy/releases/tag/v4.70">版本说明与校验值</a>　·　<a href="#快速开始">快速开始</a></p>
+  <p><a href="https://github.com/Dango-F/ServerProxy/releases/download/v4.70.1/ServerProxy-4.70.1-universal.zip"><strong>下载通用版 ZIP · 4.13 MB</strong></a>　·　<a href="https://github.com/Dango-F/ServerProxy/releases/tag/v4.70.1">版本说明与校验值</a>　·　<a href="#快速开始">快速开始</a></p>
   <p>macOS 13 及以上　·　Apple 芯片与 Intel　·　SwiftUI / AppKit</p>
 </div>
 
@@ -14,7 +14,7 @@
 
 ![多主机代理面板](docs/images/panel.png)
 
-> 以上及下方界面使用演示主机与模拟读数。v4.70 的应用本体约 **14.42 MB**，ZIP 约 **4.12 MB**，包含三个通用架构可执行文件及配套脚本。体积按十进制计算，不含本机代理客户端、远端开发工具及后续产生的日志。
+> 以上及下方界面使用演示主机与模拟读数。v4.70.1 的应用本体约 **14.46 MB**，ZIP 约 **4.13 MB**，包含三个通用架构可执行文件及配套脚本。体积按十进制计算，不含本机代理客户端、远端开发工具及后续产生的日志。
 
 ## 日常使用
 
@@ -36,7 +36,7 @@
 
 ![按用户筛选 GPU 进程与 tmux 会话](docs/images/processes.png)
 
-**查看谁在用卡。** 展开显卡可以查看进程所属用户、PID、程序名和显存占用。选择主机名旁的用户筛选器，可只看某个账号的进程。筛选后，显存条和可用显存仍反映整张卡的实际情况。
+**查看谁在用卡。** 展开显卡可以查看进程所属用户、PID、程序名和显存占用。选择主机名旁的用户筛选器，可只看某个账号的进程。筛选后，进程数与展开列表一致，只统计明确匹配的进程。如果有无法识别所属用户的进程，将指针停在进程数上即可查看本卡未计入的数量。显存条和可用显存仍反映整张卡的实际情况。
 
 **回到训练窗口。** 对当前 SSH 账号的进程，应用会尝试识别脚本名、运行时长和对应的 tmux 分屏。点击蓝色标签即可用 Ghostty 打开对应会话。容器隔离、权限限制或自定义 tmux 服务可能导致部分信息不可见。应用不会读取其他用户的命令行，也不会采集分屏内容。
 

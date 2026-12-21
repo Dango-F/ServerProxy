@@ -50,8 +50,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>ServerProxy</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>4.70</string>
-    <key>CFBundleVersion</key><string>89</string>
+    <key>CFBundleShortVersionString</key><string>4.70.1</string>
+    <key>CFBundleVersion</key><string>90</string>
     <key>LSUIElement</key><true/>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict>
