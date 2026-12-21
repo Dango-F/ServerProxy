@@ -1,4 +1,5 @@
 import ServiceManagement
+import CoreServices
 import UserNotifications
 import AppKit
 import Combine
@@ -412,6 +413,21 @@ private struct ProxyCommands: Equatable {
 private struct GPUOptions: Codable, Equatable {
     var enabled=true, tray=true, temperature=true, power=true, mib=false
     var foreground=3, background=60
+    private var processList:Bool?
+    // Optional for decoding preferences saved before per-host process filters.
+    private var processOwners:[String:String]?
+    func owner(for host:String) -> String? {
+        processOwners?[host.lowercased()]
+    }
+    mutating func selectOwner(_ owner:String?, for host:String) {
+        var next=processOwners ?? [:]
+        next[host.lowercased()]=owner.flatMap { !$0.isEmpty && GPUJob.safe($0) ? $0 : nil }
+        processOwners=next.isEmpty ? nil : next
+    }
+    var showJobs:Bool {
+        get { processList ?? true }
+        set { processList=newValue }
+    }
     var unit:String { mib ? "MiB" : "GiB" }
     func memory(_ value:Double?) -> String {
         guard let value else { return "—" }
@@ -473,9 +489,227 @@ private struct GPUDevice: Identifiable, Equatable {
     }
 }
 
+// Only numeric tmux identities may enter a command. Labels are display data.
+private struct GPUPane: Codable, Equatable {
+    let server, session, window, pane, paneID, root: Int
+    let name: String
+    var valid: Bool {
+        [server, session, window, pane, paneID, root].allSatisfy { (0...Int(Int32.max)).contains($0) }
+            && server > 0 && root > 0 && !name.isEmpty && GPUJob.safe(name)
+    }
+    var label: String { "\(name):\(window).\(pane)" }
+    var command: String {
+        // Confirm the original pane still exists and hasn't been renumbered.
+        let fields = "#{pid} #{session_id} #{window_index} #{pane_index} #{pane_id} #{pane_pid}"
+        let identity = "\(server) $\(session) \(window) \(pane) %\(paneID) \(root)"
+        let destination = "'$\(session):\(window).\(pane)'"
+        return "if tmux list-panes -a -F '\(fields)' | grep -Fxq '\(identity)'; then " +
+            "if [ -n \"${TMUX:-}\" ]; then tmux switch-client -t \(destination); " +
+            "else tmux attach-session -E -f ignore-size -t \(destination); fi; " +
+            "else echo 'tmux target changed. Refresh GPU details.' >&2; false; fi"
+    }
+    func arguments(host:String, endpoint:String, config:CommandResult) -> [String]? {
+        guard valid, TmuxInstall.validAlias(host), config.code == 0,
+              let address=SSHAddress(config:config.output), address.endpoint == endpoint,
+              address.user.range(of:#"\A[A-Za-z0-9_][A-Za-z0-9_.@-]*\z"#,options:.regularExpression) != nil,
+              address.hostname.range(of:#"\A[A-Za-z0-9_:][A-Za-z0-9_.:-]*\z"#,options:.regularExpression) != nil
+        else { return nil }
+        return ["-e","/usr/bin/ssh","-tt","-S","none","-o","ControlMaster=no",
+                "-o","ClearAllForwardings=yes","-o","PermitLocalCommand=no","-o","ForwardAgent=no",
+                "-o","ConnectTimeout=15","-o","HostName="+address.hostname,"-l",address.user,
+                "-p",address.port,"--",host,command]
+    }
+}
+
+private struct GPUJob: Codable, Equatable {
+    let gpu: String
+    let pid: Int
+    let binary, kind: String
+    let memory: Int?
+    var owner, script: String?
+    var seconds: Int?
+    var target: GPUPane?
+    var lifetime: String?
+    var checked: Bool?
+    // Local state belongs to a single tunnel generation. Never decode remote timestamps.
+    var reviewed: Date?
+    var began: Date?
+    enum CodingKeys: String, CodingKey {
+        case gpu,pid,binary,kind,memory,owner,script,seconds,target,lifetime,checked
+    }
+    var title: String { (script?.isEmpty == false ? script : nil) ?? binary }
+    func duration(at now:Date) -> String {
+        guard let seconds else { return "—" }
+        let s=began.map { max(0,Int(now.timeIntervalSince($0))) } ?? seconds
+        let days = s / 86400
+        return (days > 0 ? "\(days) 天 " : "") + String(format:"%02d:%02d:%02d",s/3600%24,s/60%60,s%60)
+    }
+    var typeName: String {
+        switch kind {
+        case "C": return "计算"
+        case "G": return "图形"
+        case "C+G": return "计算与图形"
+        case "M", "M+C": return "MPS 计算"
+        case "O": return "其他"
+        default: return "类型未知"
+        }
+    }
+    static func safe(_ text:String) -> Bool {
+        text.utf8.count <= 288 && text.rangeOfCharacter(from:.controlCharacters)==nil
+    }
+    var valid: Bool {
+        (1...Int(Int32.max)).contains(pid) && (0...1_000_000_000).contains(memory ?? 0)
+            && (0...10_000_000_000).contains(seconds ?? 0)
+            && ["C","G","C+G","M","M+C","O","?"].contains(kind)
+            && [gpu,binary,owner ?? "",script ?? ""].allSatisfy(Self.safe)
+            && target?.valid != false && validLifetime
+    }
+    private var validLifetime:Bool {
+        guard let lifetime else { return true } // Old tunnel, never eligible for reuse.
+        return lifetime.hasPrefix("\(pid)-") && lifetime.utf8.count<=53 &&
+            lifetime.range(of:#"\A[0-9]{1,10}-[0-9]{1,20}-[0-9]{1,10}-[0-9]{1,10}\z"#,options:.regularExpression) != nil
+    }
+    func usage(_ options:GPUOptions) -> String {
+        guard let memory else { return "—" }
+        if options.mib || memory < 1024 { return "\(memory) MiB" }
+        return options.memory(Double(memory))+" GiB"
+    }
+}
+
+private struct GPUJobReport: Codable, Equatable {
+    var rows:[GPUJob]
+    let unavailable:[String]
+    let truncated:Bool
+    var metrics:[String:String]?
+    // XML does not guarantee the device ordinal. Keep CSV names and indices by UUID.
+    func applying(to devices:[GPUDevice]) -> [GPUDevice]? {
+        guard let metrics, !devices.isEmpty, metrics.count==devices.count else { return nil }
+        var next=[GPUDevice]()
+        for card in devices {
+            guard let fields=metrics[card.id], fields.utf8.count<=160,
+                  fields.split(separator:",",omittingEmptySubsequences:false).count==8,
+                  let value=GPUDevice(Substring("\(card.index),\(card.id),\(card.name),"+fields)),
+                  value.mig==card.mig, let used=value.used, let total=value.total, let free=value.free,
+                  total>0, used<=total, free<=total,
+                  card.load==nil || value.load != nil, card.temp==nil || value.temp != nil,
+                  card.watts==nil || value.watts != nil, card.limit==nil || value.limit != nil
+            else { return nil }
+            next.append(value)
+        }
+        return next
+    }
+    static func parse(_ packet:String) -> GPUJobReport? {
+        guard packet.utf8.count <= 38400, let bytes=Data(base64Encoded:packet),
+              let result=try? JSONDecoder().decode(Self.self,from:bytes),
+              result.rows.allSatisfy(\.valid), result.unavailable.allSatisfy(GPUJob.safe)
+        else { return nil }
+        return result
+    }
+}
+
+private enum GPUInterest: Int { case idle, overview, details }
+
+private struct GPUJobState: Equatable {
+    var interest=GPUInterest.idle
+    var queued=false
+    var recheck=false
+    var coversDevice=false
+    var stamp:Date?
+    var pending:String?
+    var requested=Date.distantPast
+    var report:GPUJobReport?
+    var error=""
+    func rows(_ card:GPUDevice, owner:String?=nil) -> [GPUJob] {
+        report?.rows.filter { $0.gpu == card.id && (owner == nil || $0.owner == owner) } ?? []
+    }
+    func note(_ card:GPUDevice, owner:String?=nil) -> String {
+        guard let report else { return error }
+        if !available(card) { return "驱动未提供完整进程信息" }
+        if report.truncated { return "进程较多，仅列出部分记录" }
+        guard rows(card,owner:owner).isEmpty else { return "" }
+        if owner != nil {
+            if report.rows.contains(where: { $0.gpu == card.id && ($0.owner == nil || $0.owner == "其他用户") }) {
+                return "无匹配进程，部分用户无法识别"
+            }
+            return "该用户暂无可见进程"
+        }
+        return "未发现可见进程"
+    }
+    func available(_ card:GPUDevice) -> Bool {
+        guard let report, !report.unavailable.contains(card.id) else { return false }
+        return report.metrics == nil || report.metrics?[card.id] != nil
+    }
+    func count(_ card:GPUDevice, owner:String?) -> String? {
+        guard available(card), let report else { return nil }
+        let n=rows(card,owner:owner).count
+        let partial=report.truncated || (owner != nil && report.rows.contains {
+            $0.gpu==card.id && ($0.owner==nil || $0.owner=="其他用户")
+        })
+        if partial && n==0 { return nil }
+        return String(n)+(partial ? "+":"")+" 个进程"
+    }
+
+    // Only bounded numeric identities and cache flags go over the existing control pipe.
+    func options(now:Date) -> String {
+        var result=interest == .details ? "d":"s"
+        var seen=Set<String>()
+        for row in report?.rows ?? [] {
+            guard let id=row.lifetime, row.owner != nil, seen.insert(id).inserted else { continue }
+            let age=row.reviewed.map { now.timeIntervalSince($0) }
+            let flag=age.map { !recheck && (0..<30).contains($0) ? "t":"r" } ?? "p"
+            let hint=","+flag+id
+            if result.utf8.count+hint.utf8.count>2400 { break }
+            result+=hint
+        }
+        return result
+    }
+
+    mutating func merge(_ incoming:GPUJobReport, now:Date) {
+        var old=[String:GPUJob]()
+        for row in report?.rows ?? [] {
+            if let id=row.lifetime { old[id]=row }
+        }
+        var next=incoming
+        // Replace membership and memory each sample, sharing metadata across GPUs only
+        // for the same PID, start ticks, UID, parent and executable in this connection.
+        for i in next.rows.indices {
+            var row=next.rows[i]
+            guard let id=row.lifetime else { continue }
+            if let prior=old[id], prior.binary==row.binary, row.owner==nil || row.owner==prior.owner {
+                row.owner=row.owner ?? prior.owner
+                row.script=row.script ?? prior.script
+                if row.seconds==nil { row.seconds=prior.seconds; row.began=prior.began }
+                if row.checked != true { row.target=prior.target; row.reviewed=prior.reviewed }
+            }
+            if row.checked==true { row.reviewed=now }
+            if row.began==nil, let seconds=row.seconds { row.began=now.addingTimeInterval(-Double(seconds)) }
+            next.rows[i]=row
+        }
+        report=next; stamp=now; error=""
+    }
+
+    mutating func poll(now:Date, maxAge:Double, read:()->String?, cancel:()->Void) {
+        if let stamp, !(0...maxAge).contains(now.timeIntervalSince(stamp)) {
+            report=nil; self.stamp=nil
+        }
+        guard let token=pending else { return }
+        if !(0..<10).contains(now.timeIntervalSince(requested)) {
+            cancel(); pending=nil; error="进程查询超时"; return
+        }
+        guard let packet=read(), packet.hasPrefix(token+" ") else { return }
+        pending=nil
+        if let fresh=GPUJobReport.parse(String(packet.dropFirst(token.count+1))) {
+            merge(fresh,now:now)
+        } else { error="无法读取进程列表" }
+    }
+}
+
+
 private struct GPUSnapshot: Equatable {
     let session:String, channel:String
     var devices:[GPUDevice]=[]
+    var jobs=GPUJobState()
+    var supportsJobs:Bool { channel.hasPrefix("v2-jobs-") }
     var stamp:Date?
     var requested=Date.distantPast
     var pending:String?
@@ -512,7 +746,7 @@ private struct GPUSnapshot: Equatable {
         case "timeout": return "查询超时"
         case "stale": return "GPU 数据长时间未更新"
         case "io": return "无法提交查询"
-        case "": return stamp == nil ? "正在读取 GPU…" : ""
+        case "": return ""
         default: return "GPU 数据格式异常"
         }
     }
@@ -522,6 +756,72 @@ private struct GPUSnapshot: Equatable {
             return "\(devices.count) 张卡 · 最大空闲 \(options.memory(card.free)) \(options.unit) · GPU \(card.index)"
         }
         return "\(devices.count) 张 GPU · " + (devices.allSatisfy(\.mig) ? "MIG 已启用" : "可用显存未知")
+    }
+    // Connection-scoped schedule. One outstanding query per channel, with a single
+    // follow-up for manual refresh or an expansion during a summary request.
+    mutating func refresh(now:Date, interval:Int, background:Int, interest:GPUInterest,
+                          showJobs:Bool, manual:Bool, readGPU:()->String?,
+                          writeGPU:(String)throws->Void, readJobs:()->String?,
+                          writeJobs:(String,String?)throws->Void, cancel:()->Void) {
+        if manual && channel.hasPrefix("v2-") { refreshVersions=true }
+        if pending != nil {
+            if !(0..<12).contains(now.timeIntervalSince(requested)) {
+                pending=nil; error="timeout"
+            } else if let reply=readGPU() { receive(reply,now:now) }
+        }
+        expireIfNeeded(now:now,background:background)
+        let layered=channel.hasPrefix("v2-jobs-layer-")
+        var fallback=false
+        if supportsJobs && showJobs {
+            jobs.poll(now:now,maxAge:Double(max(120,background+15)),read:readJobs,cancel:cancel)
+            let age=now.timeIntervalSince(jobs.requested)
+            if jobs.coversDevice && (jobs.pending==nil || age>=3 || manual) {
+                jobs.coversDevice=false
+                if jobs.pending==nil, jobs.error.isEmpty, let next=jobs.report?.applying(to:devices) {
+                    devices=next; stamp=now; error=""
+                } else { fallback=true }
+            }
+            let entering=interest.rawValue>jobs.interest.rawValue
+            jobs.interest=interest
+            let foreground=layered ? interval:(interest == .details ? 3:5)
+            let cadence=interest == .idle ? (layered ? background:0) : foreground
+            if entering || manual { jobs.queued=true }
+            if manual { jobs.recheck=true }
+            if interest == .idle && !manual { jobs.queued=false; jobs.recheck=false }
+            let delay=jobs.error.isEmpty ? cadence:max(cadence,15)
+            let due=cadence>0 && (age>=Double(delay) || age<0)
+            let canSample = !paused && (fresh || (layered && (error.isEmpty || error=="stale")))
+            if jobs.pending==nil && (manual || (canSample && (jobs.queued || due))) {
+                let token=UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
+                jobs.requested=now
+                do {
+                    try writeJobs(token,layered ? jobs.options(now:now):nil)
+                    jobs.pending=token
+                    if layered && fresh && pending==nil && !refreshVersions && !fallback &&
+                        jobs.report?.applying(to:devices) != nil {
+                        // The next XML sample also supplies all changing device fields.
+                        jobs.coversDevice=true; requested=now
+                    }
+                } catch { jobs.error="无法提交进程查询"; cancel() }
+                jobs.queued=false; jobs.recheck=false
+            }
+        } else if jobs != GPUJobState() {
+            if jobs.pending != nil { cancel() }
+            jobs=GPUJobState()
+        }
+        let age=now.timeIntervalSince(requested)
+        let delay=error.isEmpty || error=="stale" ? interval:max(interval,30)
+        let due = !paused && interval>0 && (age>=Double(delay) || age<0 || fallback)
+        if pending==nil && !jobs.coversDevice && (manual || due || refreshVersions) {
+            let token=UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
+            requested=now; paused=false
+            do {
+                let request=refreshVersions ? token+":versions":token
+                refreshVersions=false
+                try writeGPU(request)
+                pending=token
+            } catch { self.error="io" }
+        }
     }
     mutating func receive(_ text:String, now:Date) {
         guard let pending, text.hasPrefix(pending+" ") else { return }
@@ -1083,6 +1383,33 @@ private struct TunnelStore {
         else { return nil }
         return base
     }
+    func matchesGPUHost(_ host:String,_ state:TunnelDisplay,endpoint:String) -> Bool {
+        guard !endpoint.isEmpty, let base=gpuFile(host,state) else { return false }
+        return (try? String(contentsOf:base.appendingPathExtension("endpoint"),encoding:.utf8)) == endpoint+"\n"
+    }
+    func requestJobs(_ host:String,_ state:TunnelDisplay,token:String,options:String?=nil) throws {
+        guard let base=gpuFile(host,state) else { throw CocoaError(.fileReadUnknown) }
+        try (token+"\n").write(to:base.appendingPathExtension("jobs-want"),atomically:true,encoding:.utf8)
+        let request=token+(options.map { ":"+$0 } ?? "")
+        try (request+"\n").write(to:base.appendingPathExtension("jobs-request"),atomically:true,encoding:.utf8)
+    }
+    func cancelJobs(_ host:String,_ state:TunnelDisplay) {
+        guard let base=gpuFile(host,state) else { return }
+        for suffix in ["jobs-want","jobs-request","jobs"] {
+            try? FileManager.default.removeItem(at:base.appendingPathExtension(suffix))
+        }
+    }
+    func consumeJobs(_ host:String,_ state:TunnelDisplay) -> String? {
+        guard let base=gpuFile(host,state) else { return nil }
+        let url=base.appendingPathExtension("jobs")
+        guard let file=try? FileHandle(forReadingFrom:url) else { return nil }
+        defer { try? file.close() }
+        try? FileManager.default.removeItem(at:url)
+        guard let raw=try? file.read(upToCount:38501),raw.count<=38500 else { return nil }
+        return String(data:raw,encoding:.utf8)?.trimmingCharacters(in:.newlines)
+    }
+
+
     func requestGPU(_ host:String,_ state:TunnelDisplay,token:String) throws {
         guard let base=gpuFile(host,state) else { throw CocoaError(.fileReadUnknown) }
         try (token+"\n").write(to:base.appendingPathExtension("gpu-request"),atomically:true,encoding:.utf8)
@@ -2996,23 +3323,85 @@ private final class ProxyModel: ObservableObject {
     func toggleQuickGPU(_ host: String) {
         guard canViewGPU(host), !gpuView else { return }
         quickGPUHost = quickGPUHost == host ? nil : host
+        if gpuData[host]?.supportsJobs == true { refreshGPU() }
     }
     func showAllGPUs() {
         quickGPUHost = nil
         gpuView = true
     }
+    func gpuLogin(_ host:String) -> String? {
+        guard let endpoint=endpoints[host], let split=endpoint.lastIndex(of:"@") else { return nil }
+        let login=String(endpoint[..<split])
+        return !login.isEmpty && GPUJob.safe(login) ? login : nil
+    }
+    func gpuOwners(_ host:String) -> [String] {
+        let selected=gpuOptions.owner(for:host)
+        let login=gpuLogin(host)
+        let rows=gpuData[host]?.jobs.report?.rows ?? []
+        var names=Set(rows.compactMap(\.owner).filter { !$0.isEmpty && $0 != "其他用户" })
+        if let selected { names.insert(selected) }
+        if let login {
+            names.remove(login)
+            return [login]+names.sorted()
+        }
+        return names.sorted()
+    }
+    func openJob(_ job:GPUJob, on host:String) {
+        guard let target=job.target, let endpoint=endpoints[host], TmuxInstall.validAlias(host),
+              let session=states[host], canViewGPU(host) else {
+            message="无法核对主机，请重新打开 GPU 页面。"; return
+        }
+        guard let app=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.mitchellh.ghostty") else {
+            message="未找到 Ghostty。可右键复制 tmux 命令，在目标主机终端运行。"; return
+        }
+        Task { @MainActor in
+            let config=await runLocal("/usr/bin/ssh",["-G","-T","-o","PermitLocalCommand=no","--",host])
+            guard canViewGPU(host), gpuOptions.showJobs, let snap=gpuData[host], snap.fresh,
+                  snap.session==session.sessionID, snap.channel==session.gpuChannel,
+                  (gpuOptions.owner(for:host) == nil || gpuOptions.owner(for:host) == job.owner),
+                  snap.jobs.report?.rows.contains(where:{$0.pid==job.pid && $0.lifetime==job.lifetime && $0.gpu==job.gpu && $0.target==target})==true,
+                  store.matchesGPUHost(host,session,endpoint:endpoint),
+                  let args=target.arguments(host:host,endpoint:endpoint,config:config) else {
+                message="主机或进程已变化，请刷新后重试。"; return
+            }
+            let launch=NSWorkspace.OpenConfiguration()
+            launch.createsNewApplicationInstance=true
+            launch.arguments=args
+            do { _ = try await NSWorkspace.shared.openApplication(at:app,configuration:launch) }
+            catch { message="无法打开 Ghostty，请右键复制 tmux 命令。" }
+        }
+    }
+
+
     func refreshQuickGPU(_ host: String) {
         guard quickGPUHost == host, canViewGPU(host), gpuData[host]?.pending == nil else { return }
         refreshGPU(force: true, only: host)
     }
-    @Published var gpuView=false {
-        didSet { if gpuView { quickGPUHost = nil; hoverGPUHost = nil } }
+    private func scheduleGPURefresh() {
+        guard mainWindow != nil else { return }
+        Task { @MainActor [weak self] in self?.refreshGPU() }
     }
-    @Published var gpuDetail:String?
+    @Published var gpuView=false {
+        didSet {
+            if gpuView { quickGPUHost=nil; hoverGPUHost=nil }
+            if oldValue != gpuView { scheduleGPURefresh() }
+        }
+    }
+    @Published var gpuDetail:String? {
+        didSet { if oldValue != gpuDetail { scheduleGPURefresh() } }
+    }
     @Published var gpuData:[String:GPUSnapshot]=[:]
     @Published var gpuOptions=GPUOptions() {
         didSet {
             if let data=try? JSONEncoder().encode(gpuOptions) { defaults.set(data,forKey:"gpuMonitor.v1") }
+            if (!gpuOptions.enabled || !gpuOptions.showJobs) && oldValue.enabled && oldValue.showJobs {
+                for (host,snap) in gpuData where snap.jobs.pending != nil {
+                    if let state=states[host] { store.cancelJobs(host,state) }
+                }
+                gpuData=gpuData.mapValues { value in
+                    var next=value; next.jobs=GPUJobState(); return next
+                }
+            }
             if !gpuOptions.enabled { gpuData=[:]; gpuDetail=nil; quickGPUHost=nil }
         }
     }
@@ -3046,29 +3435,16 @@ private final class ProxyModel: ObservableObject {
                 updated[host]=snap
                 continue
             }
-            if manual && state.gpuChannel.hasPrefix("v2-") { snap.refreshVersions = true }
-            let age=now.timeIntervalSince(snap.requested)
-            if snap.pending != nil {
-                if age>=12 || age<0 {
-                    snap.pending=nil; snap.error="timeout"
-                } else if let reply=store.gpuResponse(host,state) {
-                    snap.receive(reply,now:now)
-                }
-            }
-            snap.expireIfNeeded(now: now, background: gpuOptions.background)
-            let delay=snap.error.isEmpty || snap.error=="stale" ? interval : max(interval,30)
-            let due = !snap.paused && interval>0 && (age>=Double(delay) || age<0 || snap.requested == .distantPast)
-            if snap.pending==nil && (manual || due || snap.refreshVersions) {
-                let token=UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
-                snap.requested=now
-                snap.paused=false
-                do {
-                    let request = snap.refreshVersions ? token + ":versions" : token
-                    snap.refreshVersions = false
-                    try store.requestGPU(host,state,token:request)
-                    snap.pending=token
-                } catch { snap.error="io" }
-            }
+            let quick=shown && quickGPUHost==host
+            let expanded=shown && gpuView && gpuDetail?.hasPrefix(host+"/")==true
+            let interest:GPUInterest = quick || expanded ? .details:(shown && gpuView ? .overview:.idle)
+            snap.refresh(now:now,interval:interval,background:gpuOptions.background,interest:interest,
+                         showJobs:gpuOptions.showJobs,manual:manual,
+                         readGPU:{ store.gpuResponse(host,state) },
+                         writeGPU:{ try store.requestGPU(host,state,token:$0) },
+                         readJobs:{ store.consumeJobs(host,state) },
+                         writeJobs:{ try store.requestJobs(host,state,token:$0,options:$1) },
+                         cancel:{ store.cancelJobs(host,state) })
             updated[host]=snap
         }
         if updated != gpuData { gpuData=updated }
@@ -3103,9 +3479,20 @@ private final class ProxyModel: ObservableObject {
     @Published var loginError: String?
     private(set) var mainWindow: NSWindow?
 
-    func refreshLogin() {
+    @Published var systemLogin:Bool?
+    private var loginLookup:Task<Void,Never>?
+
+    func refreshLogin(opening:Bool=false) {
         let actual = SMAppService.mainApp.status
         if actual != loginStatus { loginError = nil; loginStatus = actual }
+        loginLookup?.cancel()
+        guard actual == .notFound else { systemLogin=nil; return }
+        guard opening || settingsWindow?.isVisible == true else { return }
+        loginLookup=Task { @MainActor [weak self] in
+            let value=await Task.detached(priority:.utility) { LoginItem.registered(Bundle.main.bundleURL) }.value
+            guard !Task.isCancelled, self?.loginStatus == .notFound else { return }
+            self?.systemLogin=value
+        }
     }
 
     func setLogin(_ enabled: Bool) {
@@ -3135,6 +3522,7 @@ private final class ProxyModel: ObservableObject {
         refresh(forceClash:true)
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
+        if gpuView { refreshGPU() }
     }
 
     var statusItem: TrayController?
@@ -3198,7 +3586,7 @@ private final class ProxyModel: ObservableObject {
     func showSettings() {
         if settingsWindow?.isVisible != true { portDraft = defaultOverride.map(String.init) ?? "" }
         statusItem?.dismiss()
-        refreshLogin()
+        refreshLogin(opening:true)
         if settingsWindow == nil {
             let window = NSWindow(contentRect: NSRect(x:0,y:0,width:520,height:460),
                 styleMask:[.titled,.closable], backing:.buffered, defer:false)
@@ -5381,6 +5769,157 @@ private struct HostGPUButton: View {
     }
 }
 
+private struct GPUProcessLine: View {
+    @ObservedObject var model:ProxyModel
+    let host:String
+    let job:GPUJob
+    var compact=false
+    private func copy(_ text:String) {
+        let board=NSPasteboard.general
+        board.clearContents()
+        board.setString(text,forType:.string)
+    }
+    @ViewBuilder private var session:some View {
+        if let target=job.target {
+            Button { model.openJob(job,on:host) } label: {
+                HStack(spacing:4) {
+                    Image(systemName:"terminal").imageScale(.small)
+                    Text(verbatim:target.label).truncationMode(.middle)
+                }.foregroundStyle(Color.accentColor).padding(.horizontal,6).padding(.vertical,3)
+                    .background(Color.accentColor.opacity(0.10),in:RoundedRectangle(cornerRadius:5))
+            }.buttonStyle(.plain).help("用 Ghostty 打开 tmux · "+target.label)
+                .accessibilityLabel("打开 tmux "+target.label).frame(maxWidth:compact ? 118:184,alignment:.leading)
+        } else if !compact && (job.lifetime==nil || job.reviewed != nil || job.owner != model.gpuLogin(host)) {
+            Text("未关联 tmux").foregroundStyle(.secondary)
+        }
+    }
+    @ViewBuilder private var actions:some View {
+        if let target=job.target {
+            Button("用 Ghostty 打开 tmux") { model.openJob(job,on:host) }
+            Button("复制 tmux 连接命令") { copy(target.command) }
+            Divider()
+        }
+        if let owner=job.owner, !owner.isEmpty, owner != "其他用户" {
+            if model.gpuOptions.owner(for:host) == owner {
+                Button("显示全部用户") { model.gpuOptions.selectOwner(nil,for:host) }
+            } else {
+                Button("只看 "+owner) { model.gpuOptions.selectOwner(owner,for:host) }
+            }
+            Divider()
+        }
+        Button("复制 PID") { copy(String(job.pid)) }
+        Button("复制进程或脚本名") { copy(job.title) }
+    }
+    var body:some View {
+        HStack(spacing:compact ? 6:12) {
+            if !compact {
+                Text(verbatim:job.kind).font(.caption.weight(.semibold))
+                    .foregroundStyle(job.kind=="G" ? Color.purple:Color.secondary)
+                    .frame(width:32,height:24).background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:6))
+                    .help(job.typeName)
+            }
+            VStack(alignment:.leading,spacing:3) {
+                Text(verbatim:job.title).font(compact ? .caption:.callout.weight(.medium))
+                    .truncationMode(.middle).help(job.title+" · "+job.binary+" · "+job.typeName)
+                if !compact {
+                    Text(verbatim:"PID \(job.pid)  ·  "+(job.owner ?? "用户未知")+"  ·  "+job.binary)
+                        .font(.caption).foregroundStyle(.secondary).truncationMode(.middle).textSelection(.enabled)
+                }
+            }.frame(minWidth:compact ? 54:145,maxWidth:.infinity,alignment:.leading)
+            if compact { session }
+            else { session.frame(width:184,alignment:.leading) }
+            if !compact {
+                Group {
+                    if job.began != nil {
+                        TimelineView(.periodic(from:.now,by:1)) { clock in
+                            Text(job.duration(at:clock.date))
+                        }
+                    } else { Text(job.duration(at:.now)) }
+                }.foregroundStyle(.secondary).frame(width:112,alignment:.trailing).help("进程运行时长")
+            }
+            Text(job.usage(model.gpuOptions)).fontWeight(compact ? .regular:.semibold)
+                .frame(width:compact ? 70:88,alignment:.trailing).fixedSize()
+            if !compact {
+                Menu { actions } label: { Image(systemName:"ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width:22)
+                    .accessibilityLabel("进程 \(job.pid) 操作")
+            }
+        }.lineLimit(1).monospacedDigit().font(compact ? .caption:.callout)
+            .frame(height:compact ? 24:46).contentShape(Rectangle()).contextMenu { actions }
+    }
+}
+
+private struct GPUOwnerMenu: View {
+    @ObservedObject var model:ProxyModel
+    let host:String
+    var compact=false
+    var body:some View {
+        let owner=model.gpuOptions.owner(for:host)
+        let title:String=owner ?? "全部用户"
+        let icon:String=owner==nil ? "person.2":"person.fill"
+        let tint:Color=owner==nil ? Color.primary.opacity(0.055):Color.accentColor.opacity(0.11)
+        let selection=Binding<String>(
+            get:{ model.gpuOptions.owner(for:host) ?? "" },
+            set:{ model.gpuOptions.selectOwner($0,for:host) }
+        )
+        Menu {
+            Picker("进程用户",selection:selection) {
+                Text("全部用户").tag("")
+                ForEach(model.gpuOwners(host),id:\.self) { name in
+                    Text(verbatim:name+(name == model.gpuLogin(host) ? "（当前登录）":"")).tag(name)
+                }
+            }.pickerStyle(.inline).labelsHidden()
+        } label: {
+            Label(title,systemImage:icon)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.visible)
+        .controlSize(.small).font(.caption.weight(.medium))
+        .frame(width:compact ? 88:98,height:23)
+        .padding(.horizontal,6)
+        .background(tint,in:Capsule())
+        .accessibilityLabel("筛选 GPU 进程用户，"+title)
+        .help("进程用户："+title+"。只筛选这台服务器的进程，显存和利用率仍为整卡数据。")
+    }
+}
+
+private struct GPUProcessList: View {
+    @ObservedObject var model:ProxyModel
+    let host:String
+    let gpu:GPUDevice
+    let jobs:GPUJobState
+    var compact=false
+    var body:some View {
+        let owner=model.gpuOptions.owner(for:host)
+        let rows=jobs.rows(gpu,owner:owner)
+        let note=jobs.note(gpu,owner:owner)
+        VStack(alignment:.leading,spacing:0) {
+            if !compact {
+                HStack(spacing:12) {
+                    Text("运行进程").fontWeight(.semibold)
+                    Spacer()
+                    Text("tmux 会话 · 窗口.分屏").frame(width:184,alignment:.leading)
+                    Text("运行时长").frame(width:112,alignment:.trailing)
+                    Text("显存").frame(width:88,alignment:.trailing)
+                }.padding(.trailing,34).frame(height:27).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(Array(rows.prefix(compact ? 2:rows.count).enumerated()),id:\.offset) { index,job in
+                if !compact && index>0 { Divider() }
+                GPUProcessLine(model:model,host:host,job:job,compact:compact)
+            }
+            if compact && rows.count>2 {
+                Button("另有 \(rows.count-2) 个进程 ›") {
+                    model.gpuDetail=host+"/"+gpu.id
+                    model.showAllGPUs()
+                }.buttonStyle(.link).font(.caption).frame(height:20)
+            }
+            if !note.isEmpty {
+                Text(note).font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).frame(height:compact ? 20:24)
+            }
+        }
+    }
+}
+
+
 private struct HostGPUCard: View {
     @ObservedObject var model: ProxyModel
     let host: String
@@ -5394,6 +5933,17 @@ private struct HostGPUCard: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var jobs:GPUJobState? {
+        guard let snap=model.gpuData[host], snap.fresh, snap.supportsJobs, options.showJobs else { return nil }
+        return snap.jobs
+    }
+    private func height(_ gpu:GPUDevice) -> CGFloat {
+        guard let jobs else { return 52 }
+        let owner=options.owner(for:host)
+        let count=jobs.rows(gpu,owner:owner).count
+        let lines=min(2,count)*24 + (count>2 ? 20:0) + (jobs.note(gpu,owner:owner).isEmpty ? 0:20)
+        return CGFloat(62+lines)
+    }
     private func row(_ gpu: GPUDevice) -> some View {
         VStack(spacing: 5) {
             HStack(spacing: 7) {
@@ -5412,8 +5962,14 @@ private struct HostGPUCard: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize()
                     .frame(width: options.mib ? 124 : 104, alignment: .trailing)
             }
+            if let jobs {
+                GPUProcessList(model:model,host:host,gpu:gpu,jobs:jobs,compact:true)
+            }
         }
-        .monospacedDigit().frame(height: 52)
+        .monospacedDigit().frame(height:height(gpu))
+        .overlay(alignment:.bottom) {
+            if jobs != nil && gpu.id != model.gpuData[host]?.devices.last?.id { Divider() }
+        }
     }
 
     var body: some View {
@@ -5433,10 +5989,11 @@ private struct HostGPUCard: View {
                     }
                 }
                 Spacer(minLength: 2)
+                if jobs != nil { GPUOwnerMenu(model:model,host:host,compact:true) }
                 Button { model.refreshQuickGPU(host) } label: {
                     Image(systemName: "arrow.clockwise").frame(width: 24, height: 26)
                 }
-                .buttonStyle(.borderless).disabled(snapshot?.pending != nil)
+                .buttonStyle(.borderless)
                 .help("刷新这台主机的 GPU（⌘R）").accessibilityLabel("刷新这台主机的 GPU")
             }
             if let info = model.state(for: host).gpuVersions {
@@ -5451,19 +6008,21 @@ private struct HostGPUCard: View {
                 .padding(.horizontal, 12).padding(.vertical, 9)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
             }
-            if snapshot?.fresh != true {
-                Label((snapshot?.reason ?? "正在读取 GPU…") + (cards.isEmpty ? "" : " · 以下为上次数据"),
+            if let reason=snapshot?.reason, !reason.isEmpty {
+                Label(reason + (cards.isEmpty ? "" : " · 以下为上次数据"),
                       systemImage: cards.isEmpty ? "info.circle" : "clock")
                     .font(.callout).foregroundStyle(cards.isEmpty ? Color.secondary : .orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !cards.isEmpty {
+                let contentHeight=cards.reduce(CGFloat.zero) { $0 + height($1) }
+                let cap:CGFloat = jobs == nil ? 208:345
                 ScrollView {
                     VStack(spacing: 0) {
                         ForEach(cards) { gpu in row(gpu) }
-                    }.padding(.trailing, cards.count > 4 ? 13 : 0)
+                    }.padding(.trailing, contentHeight > cap ? 13 : 0)
                 }
-                .frame(height: CGFloat(min(4, cards.count)) * 52)
+                .frame(height: min(contentHeight,cap))
                 .opacity(snapshot?.fresh == true ? 1 : 0.55)
             }
             Divider()
@@ -5504,6 +6063,22 @@ private struct GPUCardRow: View {
     private var options:GPUOptions { model.gpuOptions }
     private var key:String { host+"/"+gpu.id }
     private var expanded:Bool { model.gpuDetail==key }
+    private var jobs:GPUJobState? {
+        guard options.showJobs, let snap=model.gpuData[host], snap.fresh, snap.supportsJobs else { return nil }
+        return snap.jobs
+    }
+    @ViewBuilder private var jobCount: some View {
+        if let jobs {
+            // Reserve the badge without a spinner, placeholder count or layout shift.
+            Color.clear.frame(width:gpu.mig ? 48:72,height:16).overlay(alignment:.leading) {
+                if let count=jobs.count(gpu,owner:options.owner(for:host)) {
+                    Text(count).font(.caption2).monospacedDigit()
+                        .foregroundStyle(.secondary).fixedSize().padding(.horizontal,5).padding(.vertical,1)
+                        .background(Color.primary.opacity(0.055),in:Capsule())
+                }
+            }
+        }
+    }
     private func value(_ n:Double?,_ suffix:String) -> String {
         n.map { String(format:"%.0f",$0)+suffix } ?? "—"
     }
@@ -5541,7 +6116,10 @@ private struct GPUCardRow: View {
                             Image(systemName:expanded ? "chevron.down":"chevron.right")
                                 .font(.caption).foregroundStyle(.secondary).frame(width:9)
                             VStack(alignment:.leading,spacing:3) {
-                                Text("GPU \(gpu.index)" + (gpu.mig ? " · MIG" : "")).fontWeight(.semibold)
+                                HStack(spacing:5) {
+                                    Text("GPU \(gpu.index)" + (gpu.mig ? " · MIG" : "")).fontWeight(.semibold)
+                                    jobCount
+                                }
                                 Text(verbatim:gpu.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }.frame(width:148,alignment:.leading).help(gpu.name)
@@ -5558,6 +6136,13 @@ private struct GPUCardRow: View {
             }.frame(height:52).font(.callout).monospacedDigit()
             if expanded {
                 VStack(alignment:.leading,spacing:6) {
+                    if let jobs {
+                        GPUProcessList(model:model,host:host,gpu:gpu,jobs:jobs)
+                            .foregroundStyle(Color.primary)
+                        Divider()
+                    } else if options.showJobs && model.gpuData[host]?.supportsJobs == false {
+                        Text("当前隧道不支持进程信息，下次重新连接后可用。").font(.caption)
+                    }
                     HStack {
                         Text(verbatim:gpu.name).fontWeight(.medium)
                         Spacer()
@@ -5620,8 +6205,10 @@ private struct GPUBoard:View {
                 Text(verbatim:model.identifiedName(host)).font(.headline).lineLimit(1).truncationMode(.middle)
                     .help(model.hostInfo(host))
                 if !cards.isEmpty { Text("\(cards.count) 张").foregroundStyle(.secondary) }
-                Spacer()
-                if snap?.pending != nil { ProgressView().controlSize(.small).frame(width:14,height:14) }
+                if options.showJobs, snap?.supportsJobs == true {
+                    GPUOwnerMenu(model:model,host:host).fixedSize()
+                }
+                Spacer(minLength:0)
                 if let stamp=snap?.stamp {
                     Text("更新于 "+stamp.formatted(date:.omitted,time:.standard)).font(.caption)
                         .monospacedDigit().foregroundStyle(.secondary)
@@ -5629,8 +6216,8 @@ private struct GPUBoard:View {
             }.padding(.vertical,11)
             versions(host)
             Divider()
-            if snap?.fresh != true {
-                Label((snap?.reason ?? "正在读取 GPU…") + (cards.isEmpty ? "" : " · 以下为上次数据"),
+            if let reason=snap?.reason, !reason.isEmpty {
+                Label(reason + (cards.isEmpty ? "" : " · 以下为上次数据"),
                       systemImage:cards.isEmpty ? "info.circle" : "clock")
                     .font(.callout).foregroundStyle(cards.isEmpty ? Color.secondary : Color.orange).padding(.vertical,12)
             }
@@ -5649,7 +6236,8 @@ private struct GPUBoard:View {
             HStack(spacing:12) {
                 Text("GPU 监控").font(.headline)
                 if options.enabled {
-                    Text("\(model.gpuHosts.count) 台在线 · \(current.count) 张已读取").foregroundStyle(.secondary)
+                    Text("\(model.gpuHosts.count) 台在线" + (current.isEmpty ? "" : " · \(current.count) 张已读取"))
+                        .foregroundStyle(.secondary)
                     if let best=current.filter({!$0.mig}).compactMap(\.free).max() {
                         Divider().frame(height:14)
                         Text("单卡最多可用 " + options.memory(best) + " " + options.unit).monospacedDigit()
@@ -5675,9 +6263,9 @@ private struct GPUBoard:View {
                     }.padding(.trailing,3)
                 }
                 HStack {
-                    Text("点击设备查看详情，右键复制命令。仅显示当前 SSH 环境可见的 NVIDIA GPU。")
+                    Text(options.showJobs ? "展开显卡查看进程，点击蓝色 tmux 标签用 Ghostty 打开。" : "点击设备查看详情，右键复制命令。")
                     Spacer()
-                    Text("每 \(model.gpuDetail == nil ? options.foreground : 2) 秒刷新")
+                    Text("设备每 \(model.gpuDetail == nil ? options.foreground : 2) 秒刷新")
                 }.font(.caption).foregroundStyle(.secondary)
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -5690,7 +6278,8 @@ private struct GPUPreferences:View {
         Section {
             Toggle("启用 GPU 监控",isOn:$model.gpuOptions.enabled)
             Toggle("在菜单栏卡片显示摘要",isOn:$model.gpuOptions.tray)
-        } header: { Text("NVIDIA GPU") } footer: { Text("复用已连接的 SSH 隧道，只读取设备指标，不采集进程和用户名。") }
+            Toggle("显示 GPU 进程与 tmux",isOn:$model.gpuOptions.showJobs)
+        } header: { Text("NVIDIA GPU") } footer: { Text("进程摘要按后台频率更新。展开显卡或打开快捷弹窗时，才查询本账号的脚本名和 tmux，不传输完整命令行。") }
         Section("刷新频率") {
             Picker("GPU 页面",selection:$model.gpuOptions.foreground) {
                 ForEach([2,3,5,10,30],id:\.self) { Text("\($0) 秒").tag($0) }
@@ -6861,10 +7450,11 @@ private struct TrayCard: View {
                         Text(state.detail).font(.callout).monospacedDigit().lineLimit(2)
                             .foregroundStyle(.secondary).lineSpacing(1)
                     }
-                    if model.gpuTray && state.phase == .connected && model.presentation.shows(host) {
+                    if model.gpuTray && state.phase == .connected && model.presentation.shows(host),
+                       let summary=model.gpuData[host]?.summary(model.gpuOptions), !summary.isEmpty {
                         HStack(spacing: 5) {
                             GPUIcon(size: 13)
-                            Text(model.gpuData[host]?.summary(model.gpuOptions) ?? "读取 GPU…")
+                            Text(summary)
                                 .lineLimit(1).minimumScaleFactor(0.85)
                         }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }
@@ -6935,10 +7525,20 @@ private struct Preferences: View {
             Form {
                 if model.section == 0 {
                     Section {
-                        Toggle("登录时自动启动", isOn: Binding(
-                            get: { model.loginStatus == .enabled },
-                            set: { model.setLogin($0) }
-                        ))
+                        if model.loginStatus == .notFound {
+                            HStack {
+                                Text("登录时自动启动")
+                                Spacer()
+                                Text(model.systemLogin.map { $0 ? "已开启" : "已关闭" } ?? "以系统设置为准")
+                                    .font(.callout).foregroundStyle(.secondary)
+                                Button("打开登录项") { SMAppService.openSystemSettingsLoginItems() }
+                            }.help("由 macOS 管理，请在「登录时打开」中添加或移除服务器代理。")
+                        } else {
+                            Toggle("登录时自动启动", isOn: Binding(
+                                get: { model.loginStatus == .enabled },
+                                set: { model.setLogin($0) }
+                            ))
+                        }
                         if model.loginStatus == .requiresApproval || model.loginError != nil {
                             HStack {
                                 Text(model.loginError ?? "请在系统设置中允许登录项。")
@@ -7057,6 +7657,20 @@ private struct Preferences: View {
 }
 
 private enum LoginItem {
+    // A previous ad-hoc build can leave a stale SMAppService record after a move.
+    // Read the user's login list only on .notFound. All edits stay in System Settings.
+    static func registered(_ bundle:URL)->Bool? {
+        guard let list=LSSharedFileListCreate(nil,kLSSharedFileListSessionLoginItems.takeUnretainedValue(),nil)?.takeRetainedValue(),
+              let items=LSSharedFileListCopySnapshot(list,nil)?.takeRetainedValue() as? [LSSharedFileListItem] else { return nil }
+        let flags=UInt32(kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes)
+        var incomplete=false
+        for item in items {
+            guard let url=LSSharedFileListItemCopyResolvedURL(item,flags,nil)?.takeRetainedValue() as URL? else { incomplete=true; continue }
+            if url.resolvingSymlinksInPath().standardizedFileURL.path==bundle.resolvingSymlinksInPath().standardizedFileURL.path { return true }
+        }
+        return incomplete ? nil:false
+    }
+
     static func set(_ enabled: Bool) throws {
         let service = SMAppService.mainApp
         if enabled {
@@ -7277,8 +7891,13 @@ struct FylProxyApp {
         }
         if args.count == 2 && ["--enable-login", "--login-status"].contains(args[1]) {
             do {
+                let service=SMAppService.mainApp
+                if service.status == .notFound, LoginItem.registered(Bundle.main.bundleURL) == true {
+                    print("enabled")
+                    return
+                }
                 if args[1] == "--enable-login" { try LoginItem.set(true) }
-                switch SMAppService.mainApp.status {
+                switch service.status {
                 case .enabled: print("enabled")
                 case .requiresApproval: print("requiresApproval")
                 case .notRegistered: print("notRegistered")

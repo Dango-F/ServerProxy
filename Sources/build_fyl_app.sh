@@ -3,7 +3,7 @@
 set -euo pipefail
 
 app="${1-}"
-if [[ "$app" != /*.app || -e "$app" ]]; then
+if [[ "$app" != /*.app || -e "$app" || -L "$app" ]]; then
     printf '%s\n' '请指定一个尚不存在的 .app 绝对路径。' >&2
     exit 2
 fi
@@ -32,6 +32,7 @@ done
     -output "$bundle/Contents/MacOS/ServerProxyAskpass"
 /usr/bin/install -m 700 "$source_dir/proxy_tunnel_fyl.sh" "$bundle/Contents/Resources/proxy_tunnel_fyl.sh"
 
+/usr/bin/install -m 600 "$source_dir/proxy_gpu_tasks_fyl.py" "$bundle/Contents/Resources/proxy_gpu_tasks_fyl.py"
 /usr/bin/install -m 600 "$source_dir/proxy_lease_fyl.py" "$bundle/Contents/Resources/proxy_lease_fyl.py"
 /usr/bin/install -m 600 "$source_dir/proxy_sync_fyl.py" "$bundle/Contents/Resources/proxy_sync_fyl.py"
 /usr/bin/install -m 644 "$source_dir/proxy_ports.conf" "$bundle/Contents/Resources/proxy_ports.conf"
@@ -49,8 +50,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>ServerProxy</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>4.65</string>
-    <key>CFBundleVersion</key><string>83</string>
+    <key>CFBundleShortVersionString</key><string>4.70</string>
+    <key>CFBundleVersion</key><string>89</string>
     <key>LSUIElement</key><true/>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict>
@@ -60,6 +61,6 @@ PLIST
 /usr/bin/codesign --force --sign - "$bundle/Contents/MacOS/ServerProxyAskpass"
 /usr/bin/codesign --force --sign - "$bundle/Contents/MacOS/ServerProxyWatch"
 /usr/bin/codesign --force --sign - "$bundle"
-/usr/bin/codesign --verify --deep --strict "$bundle"
+/usr/bin/codesign --verify --deep --strict --all-architectures "$bundle"
 /usr/bin/ditto "$bundle" "$app"
 /usr/bin/touch "$app"

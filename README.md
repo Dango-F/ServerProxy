@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/images/app-icon.png" width="96" alt="服务器代理应用图标">
   <h1>服务器代理 · ServerProxy</h1>
-  <p>在 Mac 菜单栏管理远程 Linux 主机的代理连接，查看每张 GPU 的可用显存。</p>
-  <p><a href="https://github.com/Dango-F/ServerProxy/releases/download/v4.65/ServerProxy-4.65-universal.zip"><strong>下载通用版 ZIP · 3.91 MB</strong></a>　·　<a href="https://github.com/Dango-F/ServerProxy/releases/tag/v4.65">版本说明与校验值</a>　·　<a href="#快速开始">快速开始</a></p>
+  <p>在 Mac 菜单栏管理远程 Linux 主机的代理连接，查看 GPU 显存、训练进程及对应的 tmux 会话。</p>
+  <p><a href="https://github.com/Dango-F/ServerProxy/releases/download/v4.70/ServerProxy-4.70-universal.zip"><strong>下载通用版 ZIP · 4.12 MB</strong></a>　·　<a href="https://github.com/Dango-F/ServerProxy/releases/tag/v4.70">版本说明与校验值</a>　·　<a href="#快速开始">快速开始</a></p>
   <p>macOS 13 及以上　·　Apple 芯片与 Intel　·　SwiftUI / AppKit</p>
 </div>
 
@@ -14,7 +14,7 @@
 
 ![多主机代理面板](docs/images/panel.png)
 
-> 以上及下方界面使用演示主机与模拟读数。v4.65 的应用本体约 **13.53 MB**，ZIP 约 **3.91 MB**，包含三个通用架构可执行文件及配套脚本。体积按十进制计算，不含本机代理客户端、远端开发工具及后续产生的日志。
+> 以上及下方界面使用演示主机与模拟读数。v4.70 的应用本体约 **14.42 MB**，ZIP 约 **4.12 MB**，包含三个通用架构可执行文件及配套脚本。体积按十进制计算，不含本机代理客户端、远端开发工具及后续产生的日志。
 
 ## 日常使用
 
@@ -32,10 +32,20 @@
 
 显存以 GiB 显示。驱动支持的 CUDA 版本和服务器上检测到的 CUDA Toolkit 版本分别列出。前者表示驱动支持能力，后者取决于服务器的工具链。GPU 监测需要远端提供可用的 NVIDIA 驱动及 `nvidia-smi`。
 
+### 从 GPU 找到训练任务
+
+![按用户筛选 GPU 进程与 tmux 会话](docs/images/processes.png)
+
+**查看谁在用卡。** 展开显卡可以查看进程所属用户、PID、程序名和显存占用。选择主机名旁的用户筛选器，可只看某个账号的进程。筛选后，显存条和可用显存仍反映整张卡的实际情况。
+
+**回到训练窗口。** 对当前 SSH 账号的进程，应用会尝试识别脚本名、运行时长和对应的 tmux 分屏。点击蓝色标签即可用 Ghostty 打开对应会话。容器隔离、权限限制或自定义 tmux 服务可能导致部分信息不可见。应用不会读取其他用户的命令行，也不会采集分屏内容。
+
+**保留上次读数。** GPU 页默认每 3 秒刷新，展开显卡时每 2 秒刷新。后台默认每 60 秒预取进程摘要，可在设置中暂停。切回页面时先展示当前连接的有效缓存，再静默更新。查看详情时，新进程会补充关联信息，已有进程约每 30 秒复核一次 tmux。
+
 ## 快速开始
 
 1. **准备环境。** Mac 上运行 Clash，确认本地 HTTP 或混合代理端口可用。远端需允许 SSH 反向转发，使用 Linux 和 Bash，提供 Python 3.6 或更高版本、curl、可读的 `/proc/net/tcp` 和可写的用户主目录。
-2. **打开应用。** 下载并解压 ZIP，将「服务器代理.app」移入「应用程序」。发行包采用本地临时签名，未经过 Apple 公证，macOS 可能阻止首次打开。也可审阅源码后在本机编译。
+2. **打开应用。** 下载并解压 ZIP，将「服务器代理.app」移入「应用程序」。升级时请在方便断开代理时退出旧版，替换原应用后重新打开并连接。发行包采用本地临时签名，未经过 Apple 公证，macOS 可能阻止首次打开。也可审阅源码后在本机编译。
 3. **选择主机。** 已有 SSH 别名可直接选择。首次添加时点「① 新建 SSH」，核对登录地址、端口和主机指纹，再完成认证。
 4. **选择「一键配置」。** 核对主机、远端代理端口和命令后缀，按提示确认变更。应用先建立 SSH 隧道、测试网络，备份原文件后再写入代理配置。代理验证通过后，应用会检查现有 Codex，缺少时才安装，并验证桌面端能否找到和启动它。
 5. **完成首次登录。** 如果提示「等待登录」，点「复制登录命令」，在 Mac 终端执行并按提示授权，再回到应用点「重新验证」。已登录的账号可跳过此步。

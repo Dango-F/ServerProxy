@@ -187,6 +187,14 @@ class Lease:
             self.output += data
             while b"\n" in self.output:
                 line, self.output = self.output.split(b"\n", 1)
+                if line.startswith(b"FYL_GPU_TASKS "):
+                    # Optional telemetry must never tear down the lease on backpressure.
+                    if len(line) <= 2500:
+                        try:
+                            os.write(1, line + b"\n")
+                        except BlockingIOError:
+                            pass
+                    continue
                 if line.startswith((b"FYL_PROXY_GUARD_READY", b"FYL_GPU", b"FYL_CONFIG ",
                                     b"FYL_CODEX ", b"FYL_CLEAR ", b"FYL_SUFFIX ", b"FYL_HEALTH ")):
                     self.send(line.decode("ascii"))
@@ -322,9 +330,17 @@ class Lease:
                     if re.fullmatch("verify:[0-9]+", cmd):
                         self.check_upstream()
                         self.send("FYL_ACK " + cmd[7:])
+                    elif cmd.startswith("gpu:tasks:"):
+                        # Optional numeric cache hints fit in one Linux PIPE_BUF write.
+                        # Never delay a heartbeat or release the listener for a busy worker.
+                        if len(cmd) <= 2443 and re.fullmatch(r"gpu:tasks:[0-9a-f]{32}(:[sd][0-9ptr,-]*)?", cmd):
+                            try:
+                                self.dispatch(cmd)
+                            except BlockingIOError:
+                                pass
                     elif cmd.startswith(("config:", "gpu:")) and len(cmd) <= 128:
                         self.dispatch(cmd)
-            if len(self.incoming) > 512:
+            if len(self.incoming) > (2443 if self.incoming.startswith(b"gpu:tasks:") else 512):
                 self.stop("protocol")
         except (ValueError, OSError, IndexError):
             self.stop("upstream")

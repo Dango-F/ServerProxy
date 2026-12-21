@@ -92,7 +92,8 @@ PERL
 }
 
 remote_guard_command_fyl() {
-    local script_fyl helper_fyl lease_fyl
+    local script_fyl helper_fyl lease_fyl tasks_fyl
+    tasks_fyl="$(/usr/bin/dirname "${BASH_SOURCE[0]}")/proxy_gpu_tasks_fyl.py"
     lease_fyl="$(/usr/bin/dirname "${BASH_SOURCE[0]}")/proxy_lease_fyl.py"
     helper_fyl="$(/usr/bin/dirname "${BASH_SOURCE[0]}")/proxy_sync_fyl.py"
     script_fyl=$(cat <<'REMOTE'
@@ -186,6 +187,12 @@ gpu_query() {
         printf 'FYL_GPU %s %s\n' "$token" "$status"
     fi
 }
+tasks_pid=""
+gpu_tasks() {
+    timeout -k 1 6 python3 -I -B - "$1" "$2" 2>/dev/null <<'FYL_TASKS_PY' || printf 'FYL_GPU_TASKS %s 1 1 error\n' "$1"
+__FYL_TASKS_SOURCE__
+FYL_TASKS_PY
+}
 probe_pid=""
 publish_inspection() {
     sync_config inspect </dev/null
@@ -200,6 +207,14 @@ while IFS= read -r request; do
             sync_pid=$!
         else
             if [[ "$request" == config:codex || "$request" == config:repair || "$request" == config:verify ]]; then echo FYL_CODEX busy; else echo FYL_CONFIG busy; fi
+        fi
+        continue
+    fi
+    if [[ ${#request} -le 2443 && "$request" =~ ^gpu:tasks:([0-9a-f]{32})(:([sd][0-9ptr,-]*))?$ ]]; then
+        task_id=${BASH_REMATCH[1]}; task_options=${BASH_REMATCH[3]-}
+        if [[ -z "$tasks_pid" ]] || ! kill -0 "$tasks_pid" 2>/dev/null; then
+            gpu_tasks "$task_id" "$task_options" </dev/null 2>/dev/null &
+            tasks_pid=$!
         fi
         continue
     fi
@@ -226,7 +241,14 @@ REMOTE
 )
     # Bash 3's repeated pattern substitutions become very slow for multi-KB scripts.
     # Keep the command on a single OpenSSH debug line without evaluating its contents.
-    script_fyl=$(printf '%s\n' "$script_fyl" | LC_ALL=C /usr/bin/awk -v helper="$helper_fyl" -v lease="$lease_fyl" '
+    script_fyl=$(printf '%s\n' "$script_fyl" | LC_ALL=C /usr/bin/awk -v tasks="$tasks_fyl" -v helper="$helper_fyl" -v lease="$lease_fyl" '
+        /^__FYL_TASKS_SOURCE__$/ {
+            n=0
+            while ((getline line < tasks) > 0) { print line; n++ }
+            close(tasks)
+            if (!n) print "raise SystemExit(1)"
+            next
+        }
         /^__FYL_LEASE_SOURCE__$/ {
             while ((getline line < lease) > 0) print line
             close(lease)
@@ -307,6 +329,14 @@ send_guard_heartbeat_fyl() {
                 /bin/rm -f "$state_file_fyl.sync-request"
                 if [[ "$operation_fyl" =~ ^(sync(:([A-Za-z0-9_]{1,24}|-)(:[0-9a-f]{32})?)?|restore|clear:[0-9a-f]{32}|codex|repair|verify)$ ]]; then
                     printf 'config:%s\n' "$operation_fyl" || return
+                fi
+            fi
+            if [ -f "$state_file_fyl.jobs-request" ]; then
+                local job_token=""
+                read -r job_token < "$state_file_fyl.jobs-request" || :
+                /bin/rm -f "$state_file_fyl.jobs-request"
+                if [[ ${#job_token} -le 2433 && "$job_token" =~ ^[0-9a-f]{32}(:[sd][0-9ptr,-]*)?$ ]]; then
+                    printf 'gpu:tasks:%s\n' "$job_token" || return
                 fi
             fi
             if [ -f "$state_file_fyl.gpu-request" ]; then
@@ -406,6 +436,7 @@ publish_health_fyl() {
 show_ssh_output_fyl() {
     local line_fyl
     local guarded_fyl="$1" reconnecting_fyl="${2-0}" ready_fyl=0 forwarded_fyl=0 reported_fyl=0
+    local job_id="" job_part=0 job_count=0 job_data="" job_pattern='^FYL_GPU_TASKS ([0-9a-f]{32}) ([1-9]|1[0-6]) ([1-9]|1[0-6]) ([a-zA-Z0-9+/=]+)$'
     local outcome_fyl=1 gpu_generation="" ever_ready_fyl=0 pulse_count_fyl=0
     local alloc_re_fyl="^Allocated port ([1-9][0-9]{0,4}) for remote forward to 127[.]0[.]0[.]1:$PROXY_LOCAL_PORT_FYL$"
     local confirmed_fyl="debug1: remote forward success for: listen 127.0.0.1:$PROXY_REMOTE_PORT_FYL, connect 127.0.0.1:$PROXY_LOCAL_PORT_FYL"
@@ -461,6 +492,29 @@ show_ssh_output_fyl() {
                         if [ "$ever_ready_fyl" = 0 ]; then outcome_fyl=9; fi
                         log_fyl "远端代理监听异常（${line_fyl#FYL_LEASE_END }）。" ;;
                 esac ;;
+            FYL_GPU_TASKS*)
+                # Keep partial responses in memory. Never log malformed or late frames.
+                if [ "$reported_fyl" = 1 ] && [ "$guarded_fyl" = 1 ] && [ "${#line_fyl}" -le 2500 ] &&
+                   [[ "$line_fyl" =~ $job_pattern ]]; then
+                    if [ "${BASH_REMATCH[2]}" = 1 ]; then
+                        job_id=${BASH_REMATCH[1]}; job_part=0; job_count=${BASH_REMATCH[3]}; job_data=""
+                    fi
+                    if [ "$job_id" = "${BASH_REMATCH[1]}" ] && [ "$job_count" = "${BASH_REMATCH[3]}" ] &&
+                       [ "$((job_part+1))" = "${BASH_REMATCH[2]}" ]; then
+                        job_data="$job_data${BASH_REMATCH[4]}"
+                        job_part=$((job_part+1))
+                        if [ "$job_part" = "$job_count" ]; then
+                            local wanted=""
+                            if [ -f "$state_file_fyl.jobs-want" ] && read -r wanted < "$state_file_fyl.jobs-want" &&
+                               [ "$wanted" = "$job_id" ]; then
+                                printf '%s %s\n' "$job_id" "$job_data" > "$state_file_fyl.jobs.tmp" &&
+                                    /bin/mv -f "$state_file_fyl.jobs.tmp" "$state_file_fyl.jobs"
+                                if [ ! -f "$state_file_fyl.jobs-want" ]; then /bin/rm -f "$state_file_fyl.jobs"; fi
+                            fi
+                            job_id=""; job_data=""
+                        fi
+                    fi
+                fi ;;
             FYL_GPU_VERSIONS\ *)
                 if [ "$reported_fyl" = 1 ] && [ "$guarded_fyl" = 1 ] && [ -n "$gpu_generation" ] &&
                    [ "${#line_fyl}" -le 100 ] && [[ "$line_fyl" =~ ^FYL_GPU_VERSIONS\ [0-9.-]+\ [0-9.-]+\ ([0-9.-]+|missing)$ ]]; then
@@ -541,7 +595,7 @@ show_ssh_output_fyl() {
                 # Distinguish live older tunnels whose installer also created proxy files.
                 : > "$state_file_fyl.install-check"
                 # Each successful SSH attempt gets a new generation, even on retry.
-                gpu_generation="v2-$$-$SECONDS-$RANDOM"
+                gpu_generation="v2-jobs-layer-$$-$SECONDS-$RANDOM"
                 printf '%s\n' "$gpu_generation" > "$state_file_fyl.gpu-channel"
                 : > "$state_file_fyl.package-check"
                 : > "$state_file_fyl.desktop-check"
@@ -568,7 +622,10 @@ show_ssh_output_fyl() {
             fi
         fi
     done
-    if [ "$guarded_fyl" = 1 ]; then : > "$state_file_fyl.exited"; fi
+    if [ "$guarded_fyl" = 1 ]; then
+        /bin/rm -f "$state_file_fyl.jobs-want" "$state_file_fyl.jobs" "$state_file_fyl.jobs.tmp" "$state_file_fyl.jobs-request"
+        : > "$state_file_fyl.exited"
+    fi
     # Tell the supervising shell whether a forward was ever ready on this attempt.
     if [ "$ever_ready_fyl" = 1 ] && [ "$outcome_fyl" = 1 ]; then return 0; fi
     return "$outcome_fyl"
@@ -675,7 +732,7 @@ supervise_tunnel_fyl() {
             fi
             [ ! -f "$state_file_fyl.stop" ] || break
             /bin/rm -f "$state_file_fyl.allocated" "$state_file_fyl.pulse" "$state_file_fyl.lease-wait"
-            /bin/rm -f "$state_file_fyl.gpu-versions" "$state_file_fyl.gpu" "$state_file_fyl.gpu-request" "$state_file_fyl.gpu-channel" "$state_file_fyl.sync-request" "$state_file_fyl.suffix" "$state_file_fyl.clear" "$state_file_fyl.codex" "$state_file_fyl.cfg" "$state_file_fyl.exited" "$state_file_fyl.ack" "$state_file_fyl.restart" "$state_file_fyl.remote-closing" "$state_file_fyl.health" "$state_file_fyl.adaptive" "$state_file_fyl.clash-down"
+            /bin/rm -f "$state_file_fyl.jobs-want" "$state_file_fyl.jobs" "$state_file_fyl.jobs-request" "$state_file_fyl.gpu-versions" "$state_file_fyl.gpu" "$state_file_fyl.gpu-request" "$state_file_fyl.gpu-channel" "$state_file_fyl.sync-request" "$state_file_fyl.suffix" "$state_file_fyl.clear" "$state_file_fyl.codex" "$state_file_fyl.cfg" "$state_file_fyl.exited" "$state_file_fyl.ack" "$state_file_fyl.restart" "$state_file_fyl.remote-closing" "$state_file_fyl.health" "$state_file_fyl.adaptive" "$state_file_fyl.clash-down"
             if [ "$reconnecting_fyl" = 1 ]; then
                 publish_status_fyl reconnecting v4-attempt
             else
